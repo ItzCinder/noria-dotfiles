@@ -15,6 +15,8 @@ LIGHTDM_THEME_NAME=niri-noctalia
 LIGHTDM_THEME_DIR="/usr/share/lightdm-webkit/themes/$LIGHTDM_THEME_NAME"
 UPDATING=0
 KEEP_EXISTING_WALLPAPER=0
+INSTALL_IN_PROGRESS="$STATE/install-in-progress"
+ROLLBACK_READY="$STATE/rollback-ready"
 
 if [[ "$EUID" -eq 0 ]]; then
   echo "Ejecuta este instalador como tu usuario normal, sin sudo. Él pedirá sudo solo para pacman." >&2
@@ -30,13 +32,64 @@ if ((${#AUR_PKGS[@]})) && ! command -v yay >/dev/null 2>&1; then
   echo "Necesito yay para instalar los paquetes AUR: ${AUR_PKGS[*]}" >&2
   exit 1
 fi
+for command_name in pacman sudo python3; do
+  if ! command -v "$command_name" >/dev/null 2>&1; then
+    echo "Necesito '$command_name' para continuar." >&2
+    exit 1
+  fi
+done
 if [[ -e "$STATE/installed" ]]; then
   UPDATING=1
+elif [[ -e "$INSTALL_IN_PROGRESS" ]]; then
+  echo "Hay una instalación interrumpida. Ejecuta ./uninstall.sh para recuperarla antes de volver a instalar." >&2
+  exit 1
 fi
 for f in niri/config.kdl noctalia/config.toml noctalia/bar.toml noctalia/BlueDusk.json kitty/kitty.conf kitty/current-theme.conf fastfetch/config.jsonc fastfetch/arch.txt dolphinrc kdeglobals mimeapps.list xdg-desktop-portal/niri-portals.conf environment.d/90-kde-qt.conf environment.d/90-terminal.conf wallpaper/wallhaven-e7xx6r_1920x1080-dark10.png; do
   [[ -e "$ROOT/config/$f" ]] || { echo "Falta el archivo del paquete: config/$f" >&2; exit 1; }
 done
-if [[ -e "$WALLPAPER/wallhaven-e7xx6r_1920x1080-dark10.png" ]] &&
+python3 - "$ROOT/config/noctalia/BlueDusk.json" "$ROOT/config/noctalia/config.toml" "$ROOT/config/noctalia/bar.toml" "$ROOT/config/fastfetch/config.jsonc" <<'PY'
+import json
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+palette_path, config_path, bar_path, fastfetch_path = map(Path, sys.argv[1:])
+palette = json.loads(palette_path.read_text())
+
+def validate_palette(value, path):
+    if isinstance(value, dict):
+        for key, nested in value.items():
+            validate_palette(nested, f"{path}.{key}")
+    elif isinstance(value, str) and not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+        raise SystemExit(f"Color inválido en la paleta Noctalia: {path}={value!r}")
+
+for mode in ("dark", "light"):
+    if not isinstance(palette.get(mode), dict):
+        raise SystemExit(f"Falta la paleta Noctalia '{mode}'.")
+    validate_palette(palette[mode], f"palette.{mode}")
+for key in ("primary", "on_surface", "surface", "error", "tertiary"):
+    if key not in palette["dark"]:
+        raise SystemExit(f"Falta el color requerido palette.dark.{key}.")
+for path in (config_path, bar_path):
+    tomllib.loads(path.read_text())
+json.loads(fastfetch_path.read_text())
+print("Validación previa: paleta, TOML de Noctalia y JSONC de Fastfetch correctos.")
+PY
+if command -v niri >/dev/null 2>&1; then
+  niri validate --config "$ROOT/config/niri/config.kdl"
+fi
+if command -v noctalia >/dev/null 2>&1; then
+  noctalia config validate "$ROOT/config/noctalia"
+fi
+if ! command -v niri >/dev/null 2>&1 || ! command -v noctalia >/dev/null 2>&1; then
+  echo "Niri o Noctalia aún no están instalados; validaré sus configuraciones después de instalar dependencias y antes de cambiar archivos o LightDM."
+fi
+WALLPAPER_FILE="$WALLPAPER/wallhaven-e7xx6r_1920x1080-dark10.png"
+if [[ -e "$WALLPAPER_FILE" ]]; then
+  KEEP_EXISTING_WALLPAPER=1
+fi
+if [[ -e "$WALLPAPER_FILE" ]] &&
    ! cmp -s "$ROOT/config/wallpaper/wallhaven-e7xx6r_1920x1080-dark10.png" "$WALLPAPER/wallhaven-e7xx6r_1920x1080-dark10.png"; then
   if ((UPDATING)); then
     KEEP_EXISTING_WALLPAPER=1
@@ -47,7 +100,12 @@ if [[ -e "$WALLPAPER/wallhaven-e7xx6r_1920x1080-dark10.png" ]] &&
   fi
 fi
 
-mkdir -p "$STATE" "$CONFIG"
+mkdir -p "$STATE"
+touch "$INSTALL_IN_PROGRESS"
+if ((KEEP_EXISTING_WALLPAPER)); then
+  mkdir -p "$STATE/created"
+  touch "$STATE/created/kept-wallpaper"
+fi
 before="$STATE/packages-before.txt"
 if [[ ! -s "$before" ]]; then
   pacman -Qq | sort -u > "$before"
@@ -58,12 +116,30 @@ sudo pacman -Syu --needed "${PKGS[@]}"
 if ((${#AUR_PKGS[@]})); then
   yay -S --needed "${AUR_PKGS[@]}"
 fi
+pacman -Qq | sort -u > "$STATE/packages-after.txt"
+newly_added="$STATE/packages-added.new"
+comm -13 "$STATE/packages-before-run.txt" "$STATE/packages-after.txt" | sort -u > "$newly_added"
+if [[ -s "$previously_added" ]]; then
+  cat "$previously_added" "$newly_added" | sort -u > "$STATE/packages-added.merged"
+  mv "$STATE/packages-added.merged" "$previously_added"
+else
+  mv "$newly_added" "$previously_added"
+fi
+rm -f "$newly_added" "$STATE/packages-before-run.txt"
 for binary in niri noctalia jq; do
   if ! command -v "$binary" >/dev/null 2>&1; then
     echo "No encuentro '$binary' en PATH después de instalar los paquetes. No copié la configuración." >&2
     exit 1
   fi
 done
+for binary in niri noctalia; do
+  if ! command -v "$binary" >/dev/null 2>&1; then
+    echo "No encuentro '$binary' en PATH para validar la configuración." >&2
+    exit 1
+  fi
+done
+niri validate --config "$ROOT/config/niri/config.kdl"
+noctalia config validate "$ROOT/config/noctalia"
 for palette_key in primary on_surface surface error tertiary; do
   palette_color="$(jq -er ".dark.$palette_key" "$ROOT/config/noctalia/BlueDusk.json")"
   if [[ ! "$palette_color" =~ ^#[[:xdigit:]]{6}$ ]]; then
@@ -78,19 +154,7 @@ for palette_key in primary on_surface surface error tertiary; do
     tertiary) LIGHTDM_SUCCESS="$palette_color" ;;
   esac
 done
-pacman -Qq | sort -u > "$STATE/packages-after.txt"
-newly_added="$STATE/packages-added.new"
-comm -13 "$STATE/packages-before-run.txt" "$STATE/packages-after.txt" | sort -u > "$newly_added"
-if [[ -s "$previously_added" ]]; then
-  cat "$previously_added" "$newly_added" | sort -u > "$STATE/packages-added.merged"
-  mv "$STATE/packages-added.merged" "$previously_added"
-else
-  mv "$newly_added" "$previously_added"
-fi
-rm -f "$newly_added"
-rm -f "$STATE/packages-before-run.txt"
-
-mkdir -p "$STATE/backup" "$STATE/created" "$STATE/system-backup" "$WALLPAPER"
+mkdir -p "$STATE/backup" "$STATE/created" "$STATE/system-backup"
 for item in niri noctalia kitty fastfetch dolphinrc kdeglobals mimeapps.list xdg-desktop-portal environment.d; do
   if [[ -e "$CONFIG/$item" && ! -e "$STATE/created/had-$item" ]]; then
     cp -a "$CONFIG/$item" "$STATE/backup/$item"
@@ -124,6 +188,11 @@ if [[ ! -e "$STATE/created/display-manager-saved" ]]; then
   done
   touch "$STATE/created/display-manager-saved"
 fi
+
+# From this point, uninstall.sh has complete user and system backups and can
+# safely roll back an interrupted configuration or LightDM change.
+touch "$ROLLBACK_READY"
+mkdir -p "$CONFIG"
 
 mkdir -p "$CONFIG/niri/cfg" "$CONFIG/noctalia/palettes" "$CONFIG/kitty" "$CONFIG/fastfetch" "$CONFIG/xdg-desktop-portal" "$CONFIG/environment.d"
 cp -a "$ROOT/config/niri/." "$CONFIG/niri/"
@@ -274,13 +343,13 @@ sudo systemctl reset-failed lightdm.service
 systemctl --user set-environment QT_QPA_PLATFORMTHEME=kde QT_STYLE_OVERRIDE=Breeze
 systemctl --user restart xdg-desktop-portal.service
 if ((!KEEP_EXISTING_WALLPAPER)); then
+  mkdir -p "$WALLPAPER"
   cp -a "$ROOT/config/wallpaper/wallhaven-e7xx6r_1920x1080-dark10.png" "$WALLPAPER/"
   rm -f "$STATE/created/kept-wallpaper"
 else
   touch "$STATE/created/kept-wallpaper"
 fi
-niri validate --config "$CONFIG/niri/config.kdl"
-noctalia config validate
+rm -f "$INSTALL_IN_PROGRESS"
 touch "$STATE/installed"
 if ((UPDATING)); then
   echo "Actualización completada. Reinicia el equipo para aplicar LightDM y cierra sesión y vuelve a entrar en Niri para aplicar la configuración."

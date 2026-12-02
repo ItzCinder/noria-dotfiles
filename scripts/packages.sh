@@ -7,6 +7,7 @@ PKGS=(
   niri-git
   noctalia
   kitty
+  firefox
   dolphin
   vlc
   fastfetch

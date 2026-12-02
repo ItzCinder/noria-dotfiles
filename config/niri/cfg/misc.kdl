@@ -1,6 +1,8 @@
     prefer-no-csd
     screenshot-path null
 
+    // Mirrored in environment.d for user services such as the KDE portal.
+    // These values ensure applications spawned directly by Niri match them.
     environment {
         ELECTRON_OZONE_PLATFORM_HINT "auto"
         QT_QPA_PLATFORM "wayland"

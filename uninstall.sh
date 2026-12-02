@@ -8,23 +8,28 @@ if [[ -z "$PICTURES_DIR" || "$PICTURES_DIR" == "$HOME" ]]; then
   PICTURES_DIR="$HOME/Pictures"
 fi
 WALLPAPER="$PICTURES_DIR/Noctalia/wallhaven-e7xx6r_1920x1080-dark10.png"
-if [[ ! -e "$STATE/installed" ]]; then
+if [[ ! -e "$STATE/installed" && ! -e "$STATE/install-in-progress" ]]; then
   echo "No encuentro una instalación registrada en $STATE." >&2
   exit 1
 fi
+ROLLBACK_READY="$STATE/rollback-ready"
 
-mkdir -p "$STATE/uninstall-saved"
-for item in niri noctalia kitty fastfetch dolphinrc kdeglobals mimeapps.list xdg-desktop-portal environment.d; do
-  if [[ -e "$CONFIG/$item" ]]; then
-    cp -a "$CONFIG/$item" "$STATE/uninstall-saved/$item"
-  fi
-  rm -rf -- "$CONFIG/$item"
-  if [[ -e "$STATE/created/had-$item" ]]; then
-    cp -a "$STATE/backup/$item" "$CONFIG/$item"
-  fi
-done
+if [[ -e "$ROLLBACK_READY" ]]; then
+  mkdir -p "$STATE/uninstall-saved"
+  for item in niri noctalia kitty fastfetch dolphinrc kdeglobals mimeapps.list xdg-desktop-portal environment.d; do
+    if [[ -e "$CONFIG/$item" ]]; then
+      cp -a "$CONFIG/$item" "$STATE/uninstall-saved/$item"
+    fi
+    rm -rf -- "$CONFIG/$item"
+    if [[ -e "$STATE/created/had-$item" ]]; then
+      cp -a "$STATE/backup/$item" "$CONFIG/$item"
+    fi
+  done
+else
+  echo "La instalación se interrumpió antes de cambiar la configuración; no hay cambios de usuario que restaurar."
+fi
 
-if [[ -e "$STATE/created/display-manager-saved" && ! -e "$STATE/created/display-manager-restored" ]]; then
+if [[ -e "$ROLLBACK_READY" && -e "$STATE/created/display-manager-saved" && ! -e "$STATE/created/display-manager-restored" ]]; then
   # Remove our LightDM selection and put the previous display manager back.
   sudo systemctl disable lightdm.service >/dev/null 2>&1 || true
 
@@ -58,12 +63,12 @@ if [[ -e "$STATE/created/display-manager-saved" && ! -e "$STATE/created/display-
   touch "$STATE/created/display-manager-restored"
   echo "Se restauró la selección anterior del gestor de inicio. Reinicia para aplicarla."
 fi
-if [[ -e "$STATE/created/lightdm-theme-installed" ]]; then
+if [[ -e "$ROLLBACK_READY" && -e "$STATE/created/lightdm-theme-installed" ]]; then
   sudo rm -rf -- /usr/share/lightdm-webkit/themes/niri-noctalia
   rm -f -- "$STATE/created/lightdm-theme-installed"
 fi
 
-if [[ ! -e "$STATE/created/kept-wallpaper" ]]; then
+if [[ -e "$ROLLBACK_READY" && ! -e "$STATE/created/kept-wallpaper" ]]; then
   rm -f -- "$WALLPAPER"
 fi
 rm -f "$STATE/created/kept-wallpaper"
@@ -73,11 +78,20 @@ added=()
 if [[ -f "$STATE/packages-added.txt" ]]; then
   mapfile -t added < "$STATE/packages-added.txt"
 fi
+if [[ -s "$STATE/packages-before-run.txt" ]]; then
+  pacman -Qq | sort -u > "$STATE/packages-current.txt"
+  comm -13 <(sort -u "$STATE/packages-before-run.txt") "$STATE/packages-current.txt" > "$STATE/packages-interrupted.txt"
+  if [[ -s "$STATE/packages-interrupted.txt" ]]; then
+    cat <(printf '%s\n' "${added[@]}") "$STATE/packages-interrupted.txt" | sed '/^$/d' | sort -u > "$STATE/packages-added.merged"
+    mapfile -t added < "$STATE/packages-added.merged"
+    mv "$STATE/packages-added.merged" "$STATE/packages-added.txt"
+  fi
+fi
 if ((${#added[@]})); then
   echo "Paquetes que este instalador añadió y que se propondrán quitar: ${added[*]}"
   sudo pacman -Rns "${added[@]}"
 fi
-rm -f -- "$STATE/installed" "$STATE/packages-before.txt" "$STATE/packages-after.txt" "$STATE/packages-added.txt"
+rm -f -- "$STATE/installed" "$STATE/install-in-progress" "$STATE/rollback-ready" "$STATE/packages-before.txt" "$STATE/packages-before-run.txt" "$STATE/packages-after.txt" "$STATE/packages-current.txt" "$STATE/packages-interrupted.txt" "$STATE/packages-added.txt"
 rm -f -- "$STATE/created/display-manager-saved" "$STATE/created/display-manager-restored"
 rm -rf -- "$STATE/system-backup"
 echo "Desinstalación completada. Se restauraron las configuraciones previas."
